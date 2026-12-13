@@ -92,69 +92,102 @@ void EmMqttClient::subscribe(void* userData,
                              const char* topic, 
                              EmMqttOnMsgCallback msgCallback, 
                              int qos) {
-    EmMutexLock lock(m_subscriptionMutex);
-    
-    Subscription_* sub = new Subscription_();
-    sub->userData = userData;
-    sub->topicFilter.set(topic); 
-    sub->callback = msgCallback;
-    sub->qos = qos;
-    
-    m_subscriptions.push_back(sub);
-
-    // Subscribe the topic if connected, if not it will do once connection is established
-    if (m_connected.load() && m_client.load() != nullptr) {
-        esp_mqtt_client_subscribe(m_client.load(), topic, qos);
+    esp_mqtt_client_handle_t client = nullptr;
+    bool shouldSubscribe = false;
+    {
+        EmMutexLock lock(m_subscriptionMutex);
+        Subscription_* sub = new Subscription_();
+        sub->userData = userData;
+        sub->topicFilter.set(topic);
+        sub->callback = msgCallback;
+        sub->qos = qos;
+        m_subscriptions.push_back(sub);
+        client = m_client.load();
+        shouldSubscribe = m_connected.load() && (client != nullptr);
     }
+    // Subscribe the topic if connected, if not it will do once connection is established
+    // NOTE: subscription is performed outside m_subscriptionMutex to avoid AB-BA lock inversion with esp-mqtt
+    if (shouldSubscribe) {
+        esp_mqtt_client_subscribe(client, topic, qos);
+    }    
 }
 
 bool EmMqttClient::unsubscribe(const char* topic) {
-    EmMutexLock lock(m_subscriptionMutex);
     bool found = false;
-
-    for (int i = static_cast<int>(m_subscriptions.size()) - 1; i >= 0; --i) {
-        if (m_subscriptions[i]->topicFilter.equals(topic)) {
-            Subscription_* subToDelete = m_subscriptions[i];
-            m_subscriptions.erase(m_subscriptions.begin() + i);
-            delete subToDelete;
-            found = true;
+    esp_mqtt_client_handle_t client = nullptr;
+    bool shouldUnsubscribe = false;
+    {
+        EmMutexLock lock(m_subscriptionMutex);
+        for (int i = static_cast<int>(m_subscriptions.size()) - 1; i >= 0; --i) {
+            if (m_subscriptions[i]->topicFilter.equals(topic)) {
+                Subscription_* subToDelete = m_subscriptions[i];
+                m_subscriptions.erase(m_subscriptions.begin() + i);
+                delete subToDelete;
+                found = true;
+            }
         }
+        client = m_client.load();
+        shouldUnsubscribe = m_connected.load() && (client != nullptr);
     }
-    
-    // Unsubscribe the topic if connected
-    if (m_connected.load() && m_client.load() != nullptr) {
-        int msg_id = esp_mqtt_client_unsubscribe(m_client.load(), topic);
+    // NOTE: unsubscription is performed outside m_subscriptionMutex to avoid AB-BA lock inversion with esp-mqtt
+    if (shouldUnsubscribe) {
+        int msg_id = esp_mqtt_client_unsubscribe(client, topic);
         return (msg_id >= 0);
     }
-
     return found;
 }
 
 void EmMqttClient::unsubscribeAll() {
-    EmMutexLock lock(m_subscriptionMutex);
-    
-    for (const auto& sub : m_subscriptions) {
-        // Unsubscribe the topic if connected
-        if (m_connected.load() && m_client.load() != nullptr) {
-            esp_mqtt_client_unsubscribe(m_client.load(), sub->topicFilter.c_str());
+    std::vector<std::string> topics;
+    esp_mqtt_client_handle_t client = nullptr;
+    bool shouldUnsubscribe = false;
+    {
+        EmMutexLock lock(m_subscriptionMutex);
+        client = m_client.load();
+        shouldUnsubscribe = m_connected.load() && (client != nullptr);
+        if (shouldUnsubscribe) {
+            topics.reserve(m_subscriptions.size());
         }
-        delete sub;
+        for (const auto& sub : m_subscriptions) {
+            if (shouldUnsubscribe) {
+                topics.emplace_back(sub->topicFilter.c_str());
+            }
+            delete sub;
+        }
+        m_subscriptions.clear();
     }
-    m_subscriptions.clear();
+    // NOTE: unsubscription is performed outside m_subscriptionMutex to avoid AB-BA lock inversion with esp-mqtt
+    if (shouldUnsubscribe) {
+        for (const auto& topic : topics) {
+            esp_mqtt_client_unsubscribe(client, topic.c_str());
+        }
+    }
 }
 
 void EmMqttClient::onConnect_() {
-    EmMutexLock lock(m_subscriptionMutex);
-    m_connected.store(true);
     logInfo("EmMqttClient", "Connected to Broker. Auto-resubscribing...");
-
-    for (const auto& sub : m_subscriptions) {
-        esp_mqtt_client_subscribe(m_client.load(), sub->topicFilter.c_str(), sub->qos);
+    std::vector<std::pair<std::string, int>> subsToRestore;
+    esp_mqtt_client_handle_t client = nullptr;
+    EmMqttOnStatusChangedCallback statusCb = nullptr;
+    {
+        EmMutexLock lock(m_subscriptionMutex);
+        m_connected.store(true);
+        client = m_client.load();
+        statusCb = m_statusChangedCallback;
+        subsToRestore.reserve(m_subscriptions.size());
+        for (const auto& sub : m_subscriptions) {
+            subsToRestore.emplace_back(sub->topicFilter.c_str(), sub->qos);
+        }
     }
-
-    if (m_statusChangedCallback != nullptr) {
-        m_statusChangedCallback(*this, true);
+    // NOTE: subscription is performed outside m_subscriptionMutex to avoid AB-BA lock inversion with esp-mqtt
+    if (client != nullptr) {
+        for (const auto& sub : subsToRestore) {
+            esp_mqtt_client_subscribe(client, sub.first.c_str(), sub.second);
+        }
     }
+    if (statusCb != nullptr) {
+        statusCb(*this, true);
+    }    
 }
 
 void EmMqttClient::onDisconnect_() {

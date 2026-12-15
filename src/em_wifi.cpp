@@ -146,7 +146,9 @@ bool EmWiFi::startConnectionLoop(uint16_t checkIntervalSec, EmWiFiLevel checkLev
         xTaskCreatePinnedToCore(
             EmWiFi::wifiTaskCore_, // Function to execute
             "EmWiFi_task",         // Name of task
-            4096,                  // Stack size in words
+            8192,                  // Stack size in BYTES (ESP-IDF FreeRTOS uses bytes, not words!)
+                                   // Large enough for the internet check (also the TCP/HTTP one)
+                                   // and the 'connected' event handlers running in this task
             nullptr,               // Parameter passed to the task
             1,                     // Task priority
             &taskHandle,           // Task handle
@@ -192,8 +194,41 @@ void EmWiFi::connect(const char* ssid, const char* password, EmDuration waitTime
     // Lets wait extra time for this new connection
     EmTimeout conTimeout(waitTime);
     while (!isConnected() && !conTimeout.isExpired(false)) {
+        // When 'connect' runs in the connection loop task, the internet check requested
+        // by IP_EVENT_STA_GOT_IP must be done here (the task is busy waiting in this loop)
+        processPendingInternetCheck_();
+        if (!hasCurrentSsid_()) {
+            break; // Internet check failed: AP was disconnected, no need to wait
+        }
         tDelay(100, true);
     }
+}
+
+void EmWiFi::processPendingInternetCheck_() {
+    // Only one task runs the check (i.e. connection loop task or a user task waiting in 'connect')
+    if (!m_internetCheckPending.exchange(false)) {
+        return;
+    }
+    const uint32_t linkGeneration = m_linkGeneration;
+    logDebug("EmWiFi", "Checking internet connection...");
+    const bool hasInternet = checkCurrentCredentialInternetConnection_();
+    if (linkGeneration != m_linkGeneration) {
+        // WiFi got disconnected during the check: the disconnection event already handled it
+        logDebug("EmWiFi", "Disconnected during internet check");
+        return;
+    }
+    if (!hasInternet) {
+        logDebug("EmWiFi", "No internet connection: looking for another AP");
+        EmWiFi::disconnect();
+        // Notify the connection loop to check for another AP immediately
+        EmWiFi::startApConnectionLoop_();
+        return;
+    }
+    // Internet check just succeeded: no need for the periodic check to run it again now
+    m_hasInternetConnection = true;
+    m_internetCheckTimeout.restart();
+    m_connected = true;
+    EmWiFi::raiseEvent_(EmWiFiEventType::connected);
 }
 
 void EmWiFi::disconnect() {
@@ -206,6 +241,8 @@ void EmWiFi::eventHandler_(void* arg, esp_event_base_t event_base, int32_t event
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t* d = (wifi_event_sta_disconnected_t*)event_data;
         logDebug<100>("EmWiFi", "Disconnected! [Reason: %d]", d->reason);
+        m_internetCheckPending = false; // Any pending check is no more valid
+        ++m_linkGeneration;             // Invalidates any running check
         m_connected = false;
         EmWiFi::raiseEvent_(EmWiFiEventType::disconnected);
         EmWiFi::startApConnectionLoop_();
@@ -217,15 +254,18 @@ void EmWiFi::eventHandler_(void* arg, esp_event_base_t event_base, int32_t event
     } else
     if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         logDebug("EmWiFi", "Got IP!");
-        // Check if current AP has internet connection
-        if (!EmWiFi::checkCurrentCredentialInternetConnection_()) {
-            EmWiFi::disconnect();
-            // Notify the connection loop to check for another AP immediately
-            xTaskNotifyGive(EmWiFi::m_taskHandle); 
+        TaskHandle_t taskHandle = EmWiFi::m_taskHandle;
+        if (taskHandle == nullptr) {
+            // No connection loop task: the (blocking) internet check MUST NOT run in this
+            // system event task, so the connection is accepted without checking it.
+            m_connected = true;
+            EmWiFi::raiseEvent_(EmWiFiEventType::connected);
             return;
         }
-        m_connected = true;
-        EmWiFi::raiseEvent_(EmWiFiEventType::connected);
+        // The internet check is done by the connection loop task (see 'processPendingInternetCheck_').
+        // 'm_connected' stays false until the check succeeds.
+        m_internetCheckPending = true;
+        xTaskNotifyGive(taskHandle);
     }
 }
 
@@ -290,9 +330,20 @@ bool EmWiFi::getBestNetwork_(EmWiFiApCredential& bestNetwork) {
 }
 
 void EmWiFi::wifiTaskCore_(void*) {
+    UBaseType_t minFreeStack = 0; // Last logged stack high water mark
     // Endless loop until task is killed
     while (true) {
-        if (EmWiFi::hasNetworks_() &&                           // Any user defined AP
+        // Internet check requested by IP_EVENT_STA_GOT_IP (if any)
+        EmWiFi::processPendingInternetCheck_();
+
+        // Log the minimum free stack ever reached by this task (in bytes on ESP-IDF), only when it changes
+        UBaseType_t freeStack = uxTaskGetStackHighWaterMark(nullptr);
+        if (freeStack != minFreeStack) {
+            minFreeStack = freeStack;
+            logDebug<60>("EmWiFi", "Task min free stack: %u bytes", static_cast<unsigned>(freeStack));
+        }
+
+        if (EmWiFi::hasNetworks_() &&                          // Any user defined AP
             (EmWiFi::isNotConnected() ||                        // Is WiFi disconnected
              EmWiFi::hasNoInternetConnection() ||               // No internet connection
              EmWiFi::getWiFiLevel() <= EmWiFi::m_checkLevel)) { // Is WiFi level poor

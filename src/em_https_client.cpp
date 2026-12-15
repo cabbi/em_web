@@ -13,8 +13,16 @@ bool EmHttpsClient::init() {
     config.url = "https://localhost/"; // Fake initial one
     config.event_handler = http_event_handler_;
     config.user_data = this;
-    config.keep_alive_enable = true; 
+    // NOTE: 'keep_alive_enable' only drives TCP keep-alive probes. Connection reuse between
+    //       requests (i.e. no new TLS handshake) is always done unless server asks to close it.
+    config.keep_alive_enable = m_options.tcpKeepAlive;
+    if (m_options.tcpKeepAlive) {
+        config.keep_alive_idle = m_options.keepAliveIdleSec;
+        config.keep_alive_interval = m_options.keepAliveIntervalSec;
+        config.keep_alive_count = m_options.keepAliveCount;
+    }
     config.is_async = false;
+    m_isConnected = false;
 
     if (m_rootCA != nullptr) {
         config.cert_pem = m_rootCA;
@@ -57,6 +65,18 @@ esp_err_t EmHttpsClient::http_event_handler_(esp_http_client_event_t *evt) {
     if (evt->event_id == HTTP_EVENT_ON_FINISH) {
         instance->m_gotAllResponse = true;
         logDebug("EmHttpsClient", "HTTP response fully received!");
+    } else
+    if (evt->event_id == HTTP_EVENT_ON_CONNECTED) {
+        // A new TCP + TLS connection was opened (i.e. a full TLS handshake happened)
+        instance->m_isConnected = true;
+        logDebug("EmHttpsClient", "Connection opened (new TLS handshake)");
+    } else
+    if (evt->event_id == HTTP_EVENT_DISCONNECTED) {
+        // NOTE: this event is dispatched also when closing after a failed connection attempt
+        if (instance->m_isConnected) {
+            logDebug("EmHttpsClient", "Connection closed");
+        }
+        instance->m_isConnected = false;
     }
     return ESP_OK;
 }
@@ -168,6 +188,9 @@ EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint,
     }                
 
     if (!EmWiFi::isConnected()) {
+        // Drop any kept-alive connection: its socket is dead after a WiFi loss
+        EmMutexLock lock(m_resMutex);
+        esp_http_client_close(m_clientHandle);
         return EmHttpsRequestResult::notConnected;
     }
 
@@ -197,7 +220,24 @@ EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint,
     }
 
     // If the domain matches the last call, this will skip the TLS handshake completely!
+    // NOTE: sampled after 'esp_http_client_set_url' since a host change closes the connection.
+    const bool reusedConnection = m_isConnected;
+    logDebug<100>("EmHttpsClient", "Sending request on %s connection",
+                  reusedConnection ? "reused" : "new");
     esp_err_t err = esp_http_client_perform(m_clientHandle);
+
+    if (err != ESP_OK && reusedConnection && m_options.retryOnFreshConnection) {
+        // The kept connection was probably dead (server idle close, NAT timeout, WiFi reconnection...)
+        logWarning<50>("EmHttpsClient", "Reused connection failed (%s): retrying on a fresh one",
+                       esp_err_to_name(err));
+        esp_http_client_close(m_clientHandle);
+        m_resBufCurrentPos = 0;
+        if (m_resBuf && m_resBufSize > 0) {
+            m_resBuf[0] = 0;
+        }
+        m_gotAllResponse = false;
+        err = esp_http_client_perform(m_clientHandle);
+    }
 
     bool success = false;
     if (err == ESP_OK) {
@@ -208,8 +248,16 @@ EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint,
         } else {
             logError<50>("EmHttpsClient", "HTTP error code: %d", status_code);
         }
+        if (!m_gotAllResponse) {
+            // Unread response bytes would corrupt the next response on this connection
+            esp_http_client_close(m_clientHandle);
+        }
     } else {
         logError<50>("EmHttpsClient", "Connection failed: %s", esp_err_to_name(err));
+        // After a failed perform the handle may be left mid-request (e.g. HTTP_STATE_REQ_COMPLETE_DATA)
+        // on a dead socket, and every following perform would fail without sending anything.
+        // Closing resets the state to HTTP_STATE_INIT so the next request opens a fresh connection.
+        esp_http_client_close(m_clientHandle);
     }
 
     gotAllResponse = m_gotAllResponse;

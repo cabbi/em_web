@@ -28,18 +28,52 @@ enum class EmHttpsRequestResult : uint8_t {
     floodGuardBlock,     // Request to endpoint happened to soon (i.e. endpoint cooldown period did not expire) 
 };
 
+// How the client handles the connection kept open between requests (HTTP/1.1 reuse avoids
+// a new TLS handshake, ~4-6 KB, on each request). A kept connection can silently die
+// (server idle close, NAT timeout, WiFi reconnection): these options decide how to cope with it.
+//
+// The two strategies are independent and can be combined (default: both enabled):
+//  - 'tcpKeepAlive': TCP probes detect a dead connection while idle and keep NAT mappings
+//    (router, mobile carrier) alive. A probe (+ ACK, ~100 bytes) is sent only after
+//    'keepAliveIdleSec' WITHOUT any traffic; any request restarts the idle timer, so posting
+//    more often than 'keepAliveIdleSec' costs no probe at all. On a fully idle open connection
+//    the cost is ~100 bytes per 'keepAliveIdleSec' (120s -> ~2 MB/month worst case).
+//    'keepAliveIntervalSec' only applies between UNANSWERED probes: a dead connection is
+//    dropped after about idle + interval * count seconds (120 + 15*3 = 165s by default).
+//    The idle default (120s) is below the shortest NAT timeouts seen on mobile carriers (~240s)
+//    and below AWS fixed idle timeouts (350s).
+//    NOTE: avoid very small idle values (ESP-IDF default is 5s -> ~40 MB/month!).
+//    NOTE: probes carry no payload: some servers/load balancers close idle connections anyway.
+//          In that case the connection is simply re-opened on next request.
+//  - 'retryOnFreshConnection': no data while idle. If a request fails on a reused connection,
+//    the connection is closed and the request is sent once more on a fresh one. Still useful
+//    with keep-alive (e.g. server closing the connection just as the request is sent).
+//    NOTE: if the server processed the first attempt but its response got lost (e.g. timeout),
+//          the request is received twice: disable it for requests that do not tolerate duplicates.
+//
+// Example (data-limited plan, rare requests): EmHttpsConnectionOptions{.tcpKeepAlive = false}
+struct EmHttpsConnectionOptions {
+    bool tcpKeepAlive = true;          // Send TCP keep-alive probes on idle connection
+    uint16_t keepAliveIdleSec = 120;   // Seconds without traffic before sending a probe
+    uint16_t keepAliveIntervalSec = 15;// Seconds between unanswered probes
+    uint8_t keepAliveCount = 3;        // Unanswered probes before dropping the connection
+    bool retryOnFreshConnection = true;// Retry once on a fresh connection if a reused one fails
+};
+
 // The EmHttpsClient class provides a simple interface for making HTTPS requests to a server.
 // User can set an endpoint "flood guard"" to avoid publishing too many times (e.g. application bug)
 class EmHttpsClient {
     friend class EmHttpsRequestStream;
-public:    
+public:
     // Constructor for the Https Client.
     // 'root_ca' is an optional PEM format Root CA certificate string.
     // Defaults to nullptr, which triggers the internal hardware certificate bundle
     // if EM_USE_ESP_CRT_BUNDLE is defined.
+    // 'connectionOptions' defines how kept-alive connections are handled (see EmHttpsConnectionOptions).
     EmHttpsClient(const char* rootCA = nullptr,
-                  EmFloodGuard& endpointTimeout = noFloodGuard) 
-     : m_clientHandle(nullptr), 
+                  EmFloodGuard& endpointTimeout = noFloodGuard,
+                  const EmHttpsConnectionOptions& connectionOptions = EmHttpsConnectionOptions())
+     : m_clientHandle(nullptr),
        m_rootCA(rootCA),
        m_resBuf(nullptr),   // response buffer is set on request call, a mutex is used
        m_resBufSize(0),     // to protect the response buffer from concurrent access
@@ -47,7 +81,9 @@ public:
        m_openRequest(false),
        m_gotAllResponse(false),
        m_isBase64(false),
-       m_endpointTimeout(endpointTimeout) {}
+       m_isConnected(false),
+       m_endpointTimeout(endpointTimeout),
+       m_options(connectionOptions) {}
     
     virtual ~EmHttpsClient() {
         cleanup_();
@@ -169,7 +205,9 @@ private:
     ts_bool m_openRequest;
     ts_bool m_gotAllResponse;
     ts_bool m_isBase64;
+    ts_bool m_isConnected; // A connection is open (tracked via HTTP_EVENT_ON_CONNECTED/DISCONNECTED)
     EmFloodGuard& m_endpointTimeout;
+    const EmHttpsConnectionOptions m_options;
 };
 
 // A helper class to manage the lifecycle of a streamed request.

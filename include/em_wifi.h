@@ -289,6 +289,9 @@ public:
     }
 
     static bool hasInternetConnection() {
+        if (!isConnected()) {
+            return false; // No need to run a (blocking) check without WiFi connection
+        }
         if (m_internetCheckTimeout.isExpired(true)) {
             m_hasInternetConnection = EmNet::checkInternetConnection(m_internetCheckType);
         }
@@ -334,8 +337,14 @@ protected:
     static bool getBestNetwork_(EmWiFiApCredential& bestNetwork);
     static void startApConnectionLoop_() {
         // Notify the connection loop to check for another AP immediately
-        xTaskNotifyGive(EmWiFi::m_taskHandle); 
+        TaskHandle_t taskHandle = EmWiFi::m_taskHandle;
+        if (taskHandle != nullptr) {
+            xTaskNotifyGive(taskHandle);
+        }
     }
+    // Runs the internet check requested by the IP_EVENT_STA_GOT_IP event, if any.
+    // Called by the connection loop task (and by 'connect' wait loop), NEVER by the system event task.
+    static void processPendingInternetCheck_();
     static void clearCurrentSsid_() {
         EmMutexLock lock(m_networkMutex);
         m_currentSsid.clear();
@@ -451,6 +460,8 @@ protected:
     inline static std::atomic<EmWiFiLevel> m_checkLevel = EmWiFiLevel::notConnected;
     inline static std::atomic<bool> m_connected = false;
     inline static std::atomic<bool> m_hasInternetConnection = false;
+    inline static std::atomic<bool> m_internetCheckPending = false; // Got IP, internet check to be done
+    inline static std::atomic<uint32_t> m_linkGeneration = 0;       // Incremented on each disconnection
     inline static EmTimeout m_internetCheckTimeout = EmTimeout(EmDuration(0, 5, 0), true);  // % minutes to check for internet connection
     inline static EmNetInternetCheckType m_internetCheckType = EmNetInternetCheckType::udp;
 };

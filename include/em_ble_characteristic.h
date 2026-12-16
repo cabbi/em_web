@@ -67,8 +67,9 @@ public:
                         ReadCallback readCallback,
                         WriteCallback writeCallback,
                         void* userArg = nullptr)
-     : m_properties(properties), 
+     : m_properties(properties),
        m_description(userDescription),
+       m_dataLen(0), // Unknown: the server reads up to the internal buffer size
        m_readCb(readCallback),
        m_writeCb(writeCallback),
        m_userCbArg(userArg) {

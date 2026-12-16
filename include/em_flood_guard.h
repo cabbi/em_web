@@ -5,6 +5,7 @@
 
 #include "em_string_map.h"
 #include "em_timeout.h"
+#include "em_threading.h"
 
 // TODO: implement clock based flood guard that stores previous clock time in NVS so that flood 
 //       guard prevention is also available on device restarts (i.e. prevent sending on each reboot)
@@ -14,6 +15,7 @@
 // (i.e. hammering an endpoint with a lot of requests).
 class EmFloodGuard {
 public:
+    virtual ~EmFloodGuard() = default;
     virtual bool canSend(const char* endpoint) = 0;
 };
 
@@ -24,11 +26,14 @@ public:
     EmGlobalEndpointGuard(EmDuration sendTimeout)
      : m_sendTimeout(sendTimeout) {}
 
+    // NOTE: thread safe (i.e. at most one caller gets 'true' when the timeout expires)
     virtual bool canSend(const char* /*endpoint*/) override {
+        EmMutexLock lock(m_mutex);
         return m_sendTimeout.isExpired(true);
     }
 
 protected:
+    EmMutex m_mutex;
     EmTimeout m_sendTimeout;
 };
 
@@ -39,7 +44,12 @@ public:
     EmPerEndpointGuard(EmDuration sendTimeout)
      : m_sendTimeout(sendTimeout) {}
 
+    // NOTE: thread safe (the endpoints map is shared by all callers)
     virtual bool canSend(const char* endpoint) override {
+        if (endpoint == nullptr) {
+            return true;
+        }
+        EmMutexLock lock(m_mutex);
         EmTimeout* timeout = nullptr;
         if (m_endpointTimeouts.get(endpoint, timeout)) {
             // Endpoint was called before, lets check its timeout
@@ -51,6 +61,7 @@ public:
     }
 
 protected:
+    EmMutex m_mutex;
     EmStringMap<EmTimeout*> m_endpointTimeouts;
     EmDuration m_sendTimeout;
 };

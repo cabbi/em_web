@@ -32,8 +32,19 @@ void EmBleCharacteristic::uuidFromName(const char* name, ble_uuid128_t& uuid) {
         0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0x11, 0x22
     };
 
+    // Always return a valid (zero) 128 bits UUID, even on failure
+    memset(&uuid, 0, sizeof(uuid));
+    uuid.u.type = BLE_UUID_TYPE_128;
+    if (name == nullptr) {
+        ESP_LOGE("EmBleCharacteristic", "UUID from null name!");
+        return;
+    }
+
     // Initialize the PSA Crypto subsystem (Safe to call multiple times)
-    psa_crypto_init();
+    if (psa_crypto_init() != PSA_SUCCESS) {
+        ESP_LOGE("EmBleCharacteristic", "PSA crypto init failed: UUID not computed for '%s'", name);
+        return;
+    }
 
     // Setup the multi-part SHA-1 operation structure 
     psa_hash_operation_t hash_op = PSA_HASH_OPERATION_INIT;
@@ -43,18 +54,25 @@ void EmBleCharacteristic::uuidFromName(const char* name, ble_uuid128_t& uuid) {
     // Setup execution parameters for the SHA-1 algorithm block
     psa_status_t status = psa_hash_setup(&hash_op, PSA_ALG_SHA_1);
     if (status != PSA_SUCCESS) {
+        ESP_LOGE("EmBleCharacteristic", "SHA-1 setup failed: UUID not computed for '%s'", name);
         return; // Failed to prepare hashing engine
     }
 
-    // Feed the constant Namespace signature bytes 
-    psa_hash_update(&hash_op, baseNamespace, 16);
+    // Feed the constant Namespace signature bytes
+    status = psa_hash_update(&hash_op, baseNamespace, 16);
 
     // Feed your string name characters directly into the pipeline
-    psa_hash_update(&hash_op, (const uint8_t*)name, strlen(name));
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_update(&hash_op, (const uint8_t*)name, strlen(name));
+    }
 
     // Finalize the cryptographic sequence extraction
-    status = psa_hash_finish(&hash_op, sha1Result, sizeof(sha1Result), &out_len);
-    if (status != PSA_SUCCESS) {
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_finish(&hash_op, sha1Result, sizeof(sha1Result), &out_len);
+    }
+    if (status != PSA_SUCCESS || out_len < 16) {
+        psa_hash_abort(&hash_op);
+        ESP_LOGE("EmBleCharacteristic", "SHA-1 failed: UUID not computed for '%s'", name);
         return; // Extraction calculation fault
     }
 

@@ -8,6 +8,11 @@ bool EmMqttClient::init(const char* endpoint,
                         const char* client_cert, 
                         const char* client_key,
                         int keepaliveSec) {
+    if (m_client.load() != nullptr) {
+        // A second running client (same client id) would make the broker drop both connections
+        logWarning("EmMqttClient", "MQTT client already initialized (call close first)");
+        return false;
+    }
     m_statusChangedCallback = statusChangedCallback;
 
     esp_mqtt_client_config_t mqtt_cfg = {};
@@ -60,11 +65,15 @@ bool EmMqttClient::close(bool removeAllSubscriptions) {
         return false;
     }
 
-    // Stop and free the current client handle
-    esp_mqtt_client_stop(m_client.load());
-    esp_mqtt_client_destroy(m_client.load());
-    m_client.store(nullptr);
+    // Detach the handle first (i.e. new publish/subscribe calls see a closed client), 
+    // then stop and free it
+    esp_mqtt_client_handle_t client = m_client.exchange(nullptr);
     m_connected.store(false);
+    if (client == nullptr) {
+        return false;
+    }
+    esp_mqtt_client_stop(client);
+    esp_mqtt_client_destroy(client);
     return true;
 }
 
@@ -96,7 +105,7 @@ void EmMqttClient::subscribe(void* userData,
     bool shouldSubscribe = false;
     {
         EmMutexLock lock(m_subscriptionMutex);
-        Subscription_* sub = new Subscription_();
+        auto sub = std::make_shared<Subscription_>();
         sub->userData = userData;
         sub->topicFilter.set(topic);
         sub->callback = msgCallback;
@@ -120,9 +129,7 @@ bool EmMqttClient::unsubscribe(const char* topic) {
         EmMutexLock lock(m_subscriptionMutex);
         for (int i = static_cast<int>(m_subscriptions.size()) - 1; i >= 0; --i) {
             if (m_subscriptions[i]->topicFilter.equals(topic)) {
-                Subscription_* subToDelete = m_subscriptions[i];
                 m_subscriptions.erase(m_subscriptions.begin() + i);
-                delete subToDelete;
                 found = true;
             }
         }
@@ -152,7 +159,6 @@ void EmMqttClient::unsubscribeAll() {
             if (shouldUnsubscribe) {
                 topics.emplace_back(sub->topicFilter.c_str());
             }
-            delete sub;
         }
         m_subscriptions.clear();
     }
@@ -245,7 +251,8 @@ void EmMqttClient::onMessage_(const EmStringBase& topic,
                               const char* payload, 
                               size_t payloadLen,
                               EmMqttPayloadBufferStatus payloadBufferStatus) {
-    std::vector<Subscription_*> tempSubs;
+    // NOTE: the copy holds a reference on each subscription (see 'm_subscriptions')
+    std::vector<std::shared_ptr<Subscription_>> tempSubs;
     
     {
         EmMutexLock lock(m_subscriptionMutex);
@@ -274,9 +281,19 @@ void EmMqttClient::mqttEventHandler_(void* handler_args, esp_event_base_t base, 
             break;
         case MQTT_EVENT_DATA: {
             // First message data for a topic, initialize the current topic and clear the payload
-            if (event->topic_len > 0) {
-                self->m_currentTopic.set(event->topic, event->topic_len);
+            if (event->current_data_offset == 0) {
+                // NOTE: only the first part of a multi-part message has the topic
+                if (event->topic_len > 0) {
+                    if (static_cast<size_t>(event->topic_len) > self->m_currentTopic.capacity()) {
+                        logWarning<100>("EmMqttClient", "Topic truncated (%d chars)", event->topic_len);
+                    }
+                    self->m_currentTopic.set(event->topic, event->topic_len);
+                }
                 self->m_currentPayloadLen = 0;
+                // Always a null terminated payload, even if empty (i.e. never the previous message)
+                if (self->m_payloadBuffer != nullptr) {
+                    self->m_payloadBuffer[0] = '\0';
+                }
             }
             // Merge payload data with the topic message (i.e. multi-part handling)
             size_t dataToCopy = event->data_len;

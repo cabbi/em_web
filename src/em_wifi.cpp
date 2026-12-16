@@ -82,6 +82,19 @@ void EmWiFi::init(EmWiFiPsMode powerSaveMode,
     EmMutexLock lock(m_initMutex);
     m_internetCheckType = internetCheckType;
     m_internetCheckTimeout = EmTimeout(internetCheckTimeout, true);
+    initCore_(powerSaveMode, antennaType, hostname);
+}
+
+void EmWiFi::ensureInit_() {
+    EmMutexLock lock(m_initMutex);
+    // Default settings, only used if 'init' was never called
+    initCore_(EmWiFiPsMode::none, EmWiFiAntennaType::internal, nullptr);
+}
+
+void EmWiFi::initCore_(EmWiFiPsMode powerSaveMode,
+                       EmWiFiAntennaType antennaType,
+                       const char* hostname) {
+    // NOTE: 'm_initMutex' MUST be locked by the caller
     if (m_netif != nullptr) {
         // already initialized!
         return;
@@ -119,6 +132,11 @@ void EmWiFi::init(EmWiFiPsMode powerSaveMode,
                                                         &EmWiFi::eventHandler_,
                                                         nullptr,
                                                         nullptr));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
+                                                        IP_EVENT_STA_LOST_IP,
+                                                        &EmWiFi::eventHandler_,
+                                                        nullptr,
+                                                        nullptr));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_ps(static_cast<wifi_ps_type_t>(powerSaveMode)));
     ESP_ERROR_CHECK(esp_wifi_start());
@@ -135,15 +153,17 @@ bool EmWiFi::addAP(const EmWiFiApCredential& ap) {
 
 bool EmWiFi::startConnectionLoop(uint16_t checkIntervalSec, EmWiFiLevel checkLevel) {
     // In case not initialized!
-    init();
+    ensureInit_();
 
     m_checkIntervalSec = checkIntervalSec > 0 ? checkIntervalSec : 60;
     m_checkLevel = checkLevel;
-    
+
+    EmMutexLock lock(m_initMutex); // Avoid concurrent task creations
     if (m_taskHandle == nullptr) {
+        m_stopRequested = false;
         // Creates a background task running on Core 0 to leave Core 1 free for your loop()
-        TaskHandle_t taskHandle;
-        xTaskCreatePinnedToCore(
+        TaskHandle_t taskHandle = nullptr;
+        BaseType_t res = xTaskCreatePinnedToCore(
             EmWiFi::wifiTaskCore_, // Function to execute
             "EmWiFi_task",         // Name of task
             8192,                  // Stack size in BYTES (ESP-IDF FreeRTOS uses bytes, not words!)
@@ -154,22 +174,39 @@ bool EmWiFi::startConnectionLoop(uint16_t checkIntervalSec, EmWiFiLevel checkLev
             &taskHandle,           // Task handle
             0                      // Core ID (0)
         );
+        if (res != pdPASS) {
+            logError("EmWiFi", "Connection loop task creation failed!");
+            return false;
+        }
         m_taskHandle = taskHandle;
-        return taskHandle != nullptr;
+        return true;
     }
     return false;
 }
 
-void EmWiFi::stopConnectionLoop() {
+void EmWiFi::stopConnectionLoop(EmDuration waitTime) {
+    TaskHandle_t taskHandle = m_taskHandle;
+    if (taskHandle == nullptr) {
+        return;
+    }
+    // Ask the task to exit and wake it up
+    m_stopRequested = true;
+    xTaskNotifyGive(taskHandle);
+    if (taskHandle == xTaskGetCurrentTaskHandle()) {
+        return; // Called by the loop task itself (e.g. event handler): it exits on return
+    }
+    EmTimeout stopTimeout(waitTime);
+    while (m_taskHandle != nullptr && stopTimeout.isNotExpired()) {
+        tDelay(50, true);
+    }
     if (m_taskHandle != nullptr) {
-        vTaskDelete(m_taskHandle);
-        m_taskHandle = nullptr;
+        logWarning("EmWiFi", "Connection loop task still busy: it will exit later");
     }
 }
 
 void EmWiFi::connect(const char* ssid, const char* password, EmDuration waitTime) {
     // In case not initialized!
-    init();
+    ensureInit_();
 
     logDebug<100>("EmWiFi", "Connecting to '%s'...", ssid);
 
@@ -266,6 +303,16 @@ void EmWiFi::eventHandler_(void* arg, esp_event_base_t event_base, int32_t event
         // 'm_connected' stays false until the check succeeds.
         m_internetCheckPending = true;
         xTaskNotifyGive(taskHandle);
+    } else
+    if (event_base == IP_EVENT && event_id == IP_EVENT_STA_LOST_IP) {
+        // Still associated to the AP but without IP (e.g. DHCP lease not renewed):
+        // nothing can be sent, so lets go through a full disconnection/reconnection.
+        // The WIFI_EVENT_STA_DISCONNECTED event will raise the 'disconnected' event.
+        logDebug("EmWiFi", "Lost IP!");
+        m_internetCheckPending = false; // Any pending check is no more valid
+        ++m_linkGeneration;             // Invalidates any running check
+        m_connected = false;
+        esp_wifi_disconnect();
     }
 }
 
@@ -283,11 +330,15 @@ bool EmWiFi::getBestNetwork_(EmWiFiApCredential& bestNetwork) {
     scan_config.scan_time.passive = 300;            // max_ms_per_channel
     esp_err_t ret = esp_wifi_scan_start(&scan_config, true);
     if (ret != ESP_OK) {
+        logDebug<100>("EmWiFi", "Scan failed: %s", esp_err_to_name(ret));
+        raiseEvent_(EmWiFiEventType::scanEnd);
         return false;
     }
     uint16_t scanResult = 0;
     esp_wifi_scan_get_ap_num(&scanResult);
     if (scanResult == 0) {
+        esp_wifi_clear_ap_list();
+        raiseEvent_(EmWiFiEventType::scanEnd);
         return false;
     }
     // Check if any network matches and take the best one
@@ -331,8 +382,8 @@ bool EmWiFi::getBestNetwork_(EmWiFiApCredential& bestNetwork) {
 
 void EmWiFi::wifiTaskCore_(void*) {
     UBaseType_t minFreeStack = 0; // Last logged stack high water mark
-    // Endless loop until task is killed
-    while (true) {
+    // Loop until 'stopConnectionLoop' is called
+    while (!EmWiFi::m_stopRequested) {
         // Internet check requested by IP_EVENT_STA_GOT_IP (if any)
         EmWiFi::processPendingInternetCheck_();
 
@@ -369,4 +420,13 @@ void EmWiFi::wifiTaskCore_(void*) {
                         nullptr, 
                         pdMS_TO_TICKS(EmWiFi::m_checkIntervalSec*1000));
     }
+    logDebug("EmWiFi", "Connection loop task stopped");
+    EmWiFi::m_taskHandle = nullptr;
+    // An IP got just before the handle reset would wait forever for its internet
+    // check: accept it unchecked, as done without a connection loop task.
+    if (EmWiFi::m_internetCheckPending.exchange(false)) {
+        EmWiFi::m_connected = true;
+        EmWiFi::raiseEvent_(EmWiFiEventType::connected);
+    }
+    vTaskDelete(nullptr);
 }

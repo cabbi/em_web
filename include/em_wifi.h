@@ -162,15 +162,16 @@ struct EmWiFiEventHandler {
 
     uint32_t id() const { return m_id; }
 
-    void setMarkedForRemoval() {
-        m_markedForRemoval = true;
-    }
+    // Marks this handler for removal: it is also marked in the 'EmWiFi' handler pool
+    // (handlers are stored by copy), so it is removed after the current event raise.
+    inline void setMarkedForRemoval();
 
     bool markedForRemoval() const {
         return m_markedForRemoval;
     }
 
 protected:
+    friend class EmWiFi;
     uint32_t m_id;
     bool m_markedForRemoval;
     static std::atomic<uint32_t> m_nextHandlerId;
@@ -260,8 +261,10 @@ public:
     static bool startConnectionLoop(uint16_t checkIntervalSec = 60,
                                     EmWiFiLevel minCheckLevel = EmWiFiLevel::fair);
     
-    // Stops the WiFi connection check loop
-    static void stopConnectionLoop();
+    // Stops the WiFi connection check loop.
+    // The loop task exits by itself (never killed while holding a lock); this call
+    // waits up to 'waitTime' for it (no wait when called by the loop task itself).
+    static void stopConnectionLoop(EmDuration waitTime = EmDuration(0, 0, 15));
 
     // Connects to an Access Point
     static void connect(const char* ssid, 
@@ -411,23 +414,37 @@ protected:
     }
 
     static void raiseEvent_(EmWiFiEventType type) {
-        // To avoid locking event callback we go by indexes which might not be 
-        // a 100% user events safe method but it avoid deadlock in case user
-        // calls 'addEventHandler' or 'removeEventHandler' within the event handler.
-        size_t index=0;
-        for (;;)
+        // Callbacks are called WITHOUT holding the lock, so a callback can call
+        // 'addEventHandler' or 'removeEventHandler' without deadlock.
+        // We go through a snapshot of the handler ids: a handler removed (or marked
+        // for removal) by a previous callback is not called, no handler is skipped.
+        // Handlers added during this raise are called from the next event on.
+        std::vector<uint32_t> ids;
         {
-            EmWiFiEventCallback cb;
-            void* arg;
+            EmMutexLock lock(m_eventsMutex);
+            ids.reserve(m_eventHandlers.size());
+            for (const auto& h : m_eventHandlers) {
+                ids.push_back(h.id());
+            }
+        }
+        for (uint32_t id : ids) {
+            EmWiFiEventCallback cb = nullptr;
+            void* arg = nullptr;
             {
                 EmMutexLock lock(m_eventsMutex);
-                if (index >= m_eventHandlers.size())
-                    break;
-                cb = m_eventHandlers[index].callback;
-                arg = m_eventHandlers[index].userArg;
+                for (const auto& h : m_eventHandlers) {
+                    if (h.id() == id) {
+                        if (!h.markedForRemoval()) {
+                            cb = h.callback;
+                            arg = h.userArg;
+                        }
+                        break;
+                    }
+                }
             }
-            cb(arg, type);
-            ++index;
+            if (cb != nullptr) {
+                cb(arg, type);
+            }
         }
         // Remove user marked event handler
         EmMutexLock lock(m_eventsMutex);
@@ -442,6 +459,25 @@ protected:
             m_eventHandlers.end());        
     }
 
+    // Marks the stored handler with the given id for removal (see 'EmWiFiEventHandler::setMarkedForRemoval')
+    static void markEventHandlerForRemoval_(uint32_t id) {
+        EmMutexLock lock(m_eventsMutex);
+        for (auto& h : m_eventHandlers) {
+            if (h.id() == id) {
+                h.m_markedForRemoval = true;
+                break;
+            }
+        }
+    }
+    friend struct EmWiFiEventHandler;
+
+    // Initializes WiFi with default settings if not already done,
+    // without changing the settings given by the user to 'init'
+    static void ensureInit_();
+    static void initCore_(EmWiFiPsMode powerSaveMode,
+                          EmWiFiAntennaType antennaType,
+                          const char* hostname);
+
     static void eventHandler_(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);
     static void wifiTaskCore_(void* pvParameters);
 
@@ -455,6 +491,7 @@ protected:
     inline static EmMutex m_eventsMutex;
     inline static std::vector<EmWiFiEventHandler> m_eventHandlers;
     inline static std::atomic<TaskHandle_t> m_taskHandle = nullptr;
+    inline static std::atomic<bool> m_stopRequested = false; // Connection loop task exit request
 
     inline static std::atomic<uint16_t> m_checkIntervalSec = 0;
     inline static std::atomic<EmWiFiLevel> m_checkLevel = EmWiFiLevel::notConnected;
@@ -467,6 +504,11 @@ protected:
 };
 
 inline bool EmWiFiApCredential::keepMe() const { return keepMe(EmWiFi::getRssi()); }
+
+inline void EmWiFiEventHandler::setMarkedForRemoval() {
+    m_markedForRemoval = true;
+    EmWiFi::markEventHandlerForRemoval_(m_id);
+}
 
 
 #endif

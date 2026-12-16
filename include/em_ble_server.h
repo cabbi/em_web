@@ -52,12 +52,14 @@ private:
     // Private Component Logic Engines
     static void startAdvertising_();
     static void stopAdvertising_();
-    static void updateWhitelist_();
-    static void initGattServices_();
+    static bool updateWhitelist_(); // Returns true if any bonded peer is whitelisted
+    static bool initGattServices_();
     static void factoryReset_(); 
 
     // Server State Management Allocations
-    inline static const char* m_rawDeviceName = "ESP32_Server"; 
+    // Own copy of the device name (the advertising packet can hold up to 26 name chars)
+    static constexpr size_t MAX_DEVICE_NAME_LEN = 26;
+    inline static char m_rawDeviceName[MAX_DEVICE_NAME_LEN + 1] = "ESP32_Server";
     inline static uint8_t m_deviceNameLen = 12;
     inline static uint32_t m_passkey = 123456;
     inline static ts_bool m_isInitialized = false;
@@ -68,9 +70,14 @@ private:
     inline static std::vector<EmBleService*> m_services;
     
     // Flat static storage tables mapped out explicitly for NimBLE engine registration
-    inline static struct ble_gatt_svc_def m_runtimeGattTable[6]; 
-    inline static struct ble_gatt_chr_def m_runtimeCharDefinitions[32];
-    inline static struct ble_gatt_dsc_def m_runtimeDescDefinitions[32];
+    // (each table needs a zeroed terminator entry: one per service for the characteristics,
+    //  one per characteristic for the descriptors, one for the whole services table)
+    static constexpr size_t MAX_SERVICES = 5;
+    static constexpr size_t MAX_CHAR_ENTRIES = 32; // Characteristics + 1 terminator per service
+    static constexpr size_t MAX_DESC_ENTRIES = 64; // 1 description + 1 terminator per characteristic
+    inline static struct ble_gatt_svc_def m_runtimeGattTable[MAX_SERVICES + 1];
+    inline static struct ble_gatt_chr_def m_runtimeCharDefinitions[MAX_CHAR_ENTRIES];
+    inline static struct ble_gatt_dsc_def m_runtimeDescDefinitions[MAX_DESC_ENTRIES];
 
     inline static const char* TAG = "EmBleServer";
 };

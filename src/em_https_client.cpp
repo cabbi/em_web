@@ -92,6 +92,7 @@ EmHttpsRequestResult EmHttpsClient::beginRequest_(const char* endpoint,
                                                   esp_http_client_method_t method, 
                                                   const char* payload, 
                                                   EmHttpsRequestStream& resStream) {
+    resStream.m_ownsRequest = false;
     if (!isInitialized() && !init()) {
         return EmHttpsRequestResult::notInitialized;
     }
@@ -105,10 +106,23 @@ EmHttpsRequestResult EmHttpsClient::beginRequest_(const char* endpoint,
         return EmHttpsRequestResult::otherPendingRequest;
     }
 
+    if (!m_endpointTimeout.canSend(endpoint)) {
+        return EmHttpsRequestResult::floodGuardBlock;
+    }
+
     m_resMutex.lock(); // Lock the mutex to ensure exclusive access to the response stream
     m_openRequest = true;
+    // From now on the request (and the lock) is owned by this stream: released by 'endRequest_'
+    resStream.m_ownsRequest = true;
+    // NOTE: streamed data is read by the stream, it MUST NOT be copied into a (stale) 
+    //       response buffer of a previous 'executeRequest_' call
+    m_resBuf = nullptr;
+    m_resBufSize = 0;
+    m_resBufCurrentPos = 0;
 
-    // Clear old headers so a previous POST doesn't corrupt a new GET request
+    // The body is written below via 'esp_http_client_write': drop any post field of a previous
+    // request (its pointer is no more valid) and old headers (Content-Length is set by the client)
+    esp_http_client_set_post_field(m_clientHandle, nullptr, 0);
     esp_http_client_delete_header(m_clientHandle, "Content-Type");
     esp_http_client_delete_header(m_clientHandle, "Content-Length");
 
@@ -120,59 +134,60 @@ EmHttpsRequestResult EmHttpsClient::beginRequest_(const char* endpoint,
     m_isBase64 = false;
     
     int payloadLen = (payload != nullptr) ? strlen(payload) : 0;
-
     if (payloadLen > 0) {
-        char len_str[16];
-        snprintf(len_str, sizeof(len_str), "%d", payloadLen);
-        esp_http_client_set_header(m_clientHandle, "Content-Length", len_str);
         esp_http_client_set_header(m_clientHandle, "Content-Type", "application/json"); 
-    } else if (method == HTTP_METHOD_POST || method == HTTP_METHOD_PUT) {
-        esp_http_client_set_header(m_clientHandle, "Content-Length", "0");
     }
 
-    if (esp_http_client_open(m_clientHandle, payloadLen) != ESP_OK) {
-        m_openRequest = false;
-        m_resMutex.unlock();
-        return EmHttpsRequestResult::notInitialized;
+    esp_err_t err = esp_http_client_open(m_clientHandle, payloadLen);
+    if (err != ESP_OK) {
+        logError<80>("EmHttpsClient", "Connection failed: %s", esp_err_to_name(err));
+        // Reset the client state (i.e. next request opens a fresh connection)
+        endRequest_(resStream);
+        return EmHttpsRequestResult::failed;
     }
 
     if (payloadLen > 0) {
         if (esp_http_client_write(m_clientHandle, payload, payloadLen) < 0) {
-            esp_http_client_close(m_clientHandle);
-            m_openRequest = false;
-            m_resMutex.unlock();
+            endRequest_(resStream);
             return EmHttpsRequestResult::failed;
         }
     }
 
     // Fetch headers to prepare for reading the response. 
-    int header_res = esp_http_client_fetch_headers(m_clientHandle); 
+    int64_t header_res = esp_http_client_fetch_headers(m_clientHandle); 
     if (header_res < 0) {
-        esp_http_client_close(m_clientHandle);
-        m_openRequest = false;
-        m_resMutex.unlock();
+        endRequest_(resStream);
         return EmHttpsRequestResult::failed;
     }
     
     int status_code = esp_http_client_get_status_code(m_clientHandle);
-    int response_size = esp_http_client_get_content_length(m_clientHandle);
+    int64_t response_size = esp_http_client_get_content_length(m_clientHandle);
+    if (esp_http_client_is_chunked_response(m_clientHandle) || response_size > INT32_MAX) {
+        response_size = -1; // Unknown length
+    }
 
     // Hand over the live, open connection pointers directly to the stream object
-    resStream.attach_(m_clientHandle, status_code, response_size, m_isBase64);
+    resStream.attach_(m_clientHandle, status_code, static_cast<int>(response_size), m_isBase64);
     
     if (status_code >= 200 && status_code < 300) {
         return EmHttpsRequestResult::success;
     }
+    // NOTE: the request stays open (owned by the stream) until the stream ends
     return EmHttpsRequestResult::failed;
 }
 
 // Separate cleanup routine once the caller finishes reading
-void EmHttpsClient::endRequest_() {
-    if (m_openRequest) {
-        esp_http_client_close(m_clientHandle); 
-        m_openRequest = false;
-        m_resMutex.unlock(); 
-    }                
+void EmHttpsClient::endRequest_(EmHttpsRequestStream& resStream) {
+    // Only the stream owning the open request can end it (and release the lock it holds)
+    if (!resStream.m_ownsRequest) {
+        return;
+    }
+    resStream.m_ownsRequest = false;
+    resStream.m_espClient = nullptr;
+    resStream.m_isEof = true;
+    esp_http_client_close(m_clientHandle); 
+    m_openRequest = false;
+    m_resMutex.unlock(); 
 }
 
 EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint, 
@@ -182,6 +197,11 @@ EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint,
                                     size_t responseSize,
                                     bool isJsonRequest,
                                     bool& gotAllResponse) {
+    gotAllResponse = false;
+    if (response != nullptr && responseSize > 0) {
+        response[0] = 0; // No (old) content if the response has no body
+    }
+
     if (!isInitialized() && !init()) {
         logError<50>("EmHttpsClient", "Client did not initialize correctly!");
         return EmHttpsRequestResult::notInitialized;
@@ -194,11 +214,15 @@ EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint,
         return EmHttpsRequestResult::notConnected;
     }
 
+    if (!m_endpointTimeout.canSend(endpoint)) {
+        return EmHttpsRequestResult::floodGuardBlock;
+    }
+
     logDebug<200>("EmHttpsClient", "Executing HTTP request: %s", payload);
 
     EmMutexLock lock(m_resMutex);
     m_resBuf = response; 
-    m_resBufSize = responseSize;
+    m_resBufSize = (response != nullptr) ? responseSize : 0;
     m_resBufCurrentPos = 0;
     m_gotAllResponse = false;
 
@@ -206,17 +230,19 @@ EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint,
     esp_http_client_set_url(m_clientHandle, endpoint);
     esp_http_client_set_method(m_clientHandle, method);
 
-    if (method == HTTP_METHOD_POST && payload != nullptr) {
+    // NOTE: 'Content-Length' is set by the client itself (from the post field length).
+    //       The post field (i.e. a pointer to 'payload') MUST always be set: the client keeps
+    //       it for the next requests, so a previous (no more valid) payload would be sent again.
+    if ((method == HTTP_METHOD_POST || method == HTTP_METHOD_PUT) && payload != nullptr) {
         if (isJsonRequest) {
             esp_http_client_set_header(m_clientHandle, "Content-Type", "application/json");
+        } else {
+            esp_http_client_delete_header(m_clientHandle, "Content-Type");
         }
-        
-        char contentLengthStr[16] = {0};
-        size_t payloadLen = strlen(payload);
-        snprintf(contentLengthStr, sizeof(contentLengthStr), "%zu", payloadLen);
-        esp_http_client_set_header(m_clientHandle, "Content-Length", contentLengthStr);
-
-        esp_http_client_set_post_field(m_clientHandle, payload, (int)payloadLen);
+        esp_http_client_set_post_field(m_clientHandle, payload, static_cast<int>(strlen(payload)));
+    } else {
+        // Also removes the 'Content-Type' header
+        esp_http_client_set_post_field(m_clientHandle, nullptr, 0);
     }
 
     // If the domain matches the last call, this will skip the TLS handshake completely!
@@ -261,21 +287,32 @@ EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint,
     }
 
     gotAllResponse = m_gotAllResponse;
+    // The caller buffer is valid only during this call: never write into it again
+    // (e.g. a later streamed request would dispatch HTTP_EVENT_ON_DATA as well)
+    m_resBuf = nullptr;
+    m_resBufSize = 0;
+    m_resBufCurrentPos = 0;
+    // The payload is valid only during this call as well
+    esp_http_client_set_post_field(m_clientHandle, nullptr, 0);
     return success ? EmHttpsRequestResult::success : EmHttpsRequestResult::failed;
 }
 
 int EmHttpsRequestStream::available() {
-    if (m_isEof) {
+    if (m_isEof || m_espClient == nullptr) {
         return 0;
     }
-    if (m_peekedByte != -1) {
+    if (m_availableBytes > 0) {
+        return m_availableBytes; 
+    }
+    if (m_peekedByte != -1 || (m_isBase64 && m_b64CachePos < m_b64CacheLen)) {
         return 1;
-    }    
-    return m_availableBytes; 
+    }
+    // Unknown length (e.g. chunked): more data might come until EOF is reached
+    return (m_availableBytes < 0) ? 1 : 0;
 }
 
 int EmHttpsRequestStream::peek() {
-    if (m_isEof) {
+    if (m_isEof || m_espClient == nullptr) {
         return -1;
     }
 
@@ -327,14 +364,14 @@ int EmHttpsRequestStream::peek() {
         }
         return -1; // Hit EOF or corrupted Base64 formatting data
     } else {
-        // Handle Standard Raw Binary Peek Logic (Your original corrected architecture)
+        // Raw binary: the peeked byte is cached so the next read() or peek() returns it
         uint8_t b;
         int res = esp_http_client_read(m_espClient, (char*)&b, 1);
         if (res <= 0) {
             m_isEof = true;
             return -1;
         }
-        m_peekedByte = b; // Cache it so the next read() or peek() loop catches it
+        m_peekedByte = b;
         return m_peekedByte;
     }
 }
@@ -349,13 +386,13 @@ int EmHttpsRequestStream::read() {
 }
 
 size_t EmHttpsRequestStream::read(uint8_t* buffer, size_t length) {
-    if (m_isEof || length == 0) {
+    if (buffer == nullptr || length == 0 || m_espClient == nullptr) {
         return 0;
     }
 
     size_t totalBytesWrittenToCaller = 0;
 
-    // Empty single-byte peek cache first
+    // Empty single-byte peek cache first (i.e. even if EOF was reached after peeking)
     if (m_peekedByte != -1) {
         buffer[totalBytesWrittenToCaller] = (uint8_t)m_peekedByte;
         m_peekedByte = -1;
@@ -364,13 +401,16 @@ size_t EmHttpsRequestStream::read(uint8_t* buffer, size_t length) {
     }
 
     if (m_isBase64) {
-        while (length > 0 && !m_isEof) {
+        while (length > 0) {
             // Drain leftovers from internal cache
             if (m_b64CachePos < m_b64CacheLen) {
                 buffer[totalBytesWrittenToCaller] = m_b64Cache[m_b64CachePos++];
                 totalBytesWrittenToCaller++;
                 length--;
                 continue; 
+            }
+            if (m_isEof) {
+                break;
             }
 
             // Fetch a complete 4-char text block
@@ -401,26 +441,20 @@ size_t EmHttpsRequestStream::read(uint8_t* buffer, size_t length) {
                 }
             }
         }
-        
-        // Remaining bytes computation
-        if (m_availableBytes >= (int)totalBytesWrittenToCaller) {
-            m_availableBytes -= totalBytesWrittenToCaller;
-        } else {
-            m_availableBytes = 0;
-        }
     } 
-    else { // Raw bytes (no base 64 encoding!)
-        if (length > 0) {
-            int res = esp_http_client_read(m_espClient, (char*)(buffer + totalBytesWrittenToCaller), length);
-            if (res > 0) {
-                totalBytesWrittenToCaller += res;
-                m_availableBytes -= res;
-            } else if (res <= 0) {
-                m_isEof = true;
-            }
+    else if (length > 0 && !m_isEof) { // Raw bytes (no base 64 encoding!)
+        int res = esp_http_client_read(m_espClient, (char*)(buffer + totalBytesWrittenToCaller), length);
+        if (res > 0) {
+            totalBytesWrittenToCaller += res;
+        } else {
+            m_isEof = true;
         }
     }
 
+    // Remaining bytes (only if the length is known, i.e. not negative)
+    if (m_availableBytes > 0) {
+        m_availableBytes = (m_availableBytes >= (int)totalBytesWrittenToCaller) ?
+                            m_availableBytes - (int)totalBytesWrittenToCaller : 0;
+    }
     return totalBytesWrittenToCaller;
 }
-

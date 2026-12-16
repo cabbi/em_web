@@ -9,9 +9,15 @@
 void EmBleServer::init(const EmStringBase& deviceName, uint32_t passkey) {
     if (m_isInitialized) return;
 
-    // Map properties using your custom EmStringBase instance APIs
-    m_rawDeviceName = deviceName.c_str(); 
-    m_deviceNameLen = (uint8_t)deviceName.length();
+    // Keep our own copy of the name: the given string might not outlive the server
+    size_t nameLen = deviceName.length();
+    if (nameLen > MAX_DEVICE_NAME_LEN) {
+        ESP_LOGW(TAG, "Device name truncated to %u chars", static_cast<unsigned>(MAX_DEVICE_NAME_LEN));
+        nameLen = MAX_DEVICE_NAME_LEN;
+    }
+    memcpy(m_rawDeviceName, deviceName.c_str(), nameLen);
+    m_rawDeviceName[nameLen] = '\0';
+    m_deviceNameLen = static_cast<uint8_t>(nameLen);
     m_passkey = passkey;
 
     esp_err_t ret = nvs_flash_init();
@@ -49,10 +55,11 @@ bool EmBleServer::start() {
     if (!m_isInitialized || m_started) {
         return false;
     }
-    m_started = true;
-
     // Dynamic conversion mapping layout of C++ Tree objects into continuous plain C tables
-    initGattServices_();
+    if (!initGattServices_()) {
+        return false;
+    }
+    m_started = true;
 
     // Spawns thread controller running background core operations
     nimble_port_freertos_init(EmBleServer::nimbleHostTask_);
@@ -92,7 +99,29 @@ bool EmBleServer::stop() {
     return true;
 }
 
-void EmBleServer::initGattServices_() {
+// 0x2901 is the standard 16-bit UUID for a Characteristic User Description (CUD).
+// NimBLE keeps the pointer: it MUST outlive the registration (static storage).
+static const ble_uuid16_t s_cudUuid = BLE_UUID16_INIT(0x2901);
+
+bool EmBleServer::initGattServices_() {
+    // Check the static tables capacity first (they have no bounds otherwise)
+    if (getServiceCount() > MAX_SERVICES) {
+        ESP_LOGE(TAG, "Too many services: %u (max %u)",
+                 static_cast<unsigned>(getServiceCount()), static_cast<unsigned>(MAX_SERVICES));
+        return false;
+    }
+    size_t charEntries = 0;
+    size_t descEntries = 0;
+    for (EmBleService* svc : m_services) {
+        charEntries += svc->getCharCount() + 1; // + service terminator
+        descEntries += svc->getCharCount() * 2; // description + terminator
+    }
+    if (charEntries > MAX_CHAR_ENTRIES || descEntries > MAX_DESC_ENTRIES) {
+        ESP_LOGE(TAG, "Too many characteristics (%u table entries, max %u)",
+                 static_cast<unsigned>(charEntries), static_cast<unsigned>(MAX_CHAR_ENTRIES));
+        return false;
+    }
+
     ble_svc_gap_init();
     ble_svc_gatt_init();
 
@@ -105,21 +134,14 @@ void EmBleServer::initGattServices_() {
 
         for (size_t c = 0; c < currentSvc->getCharCount(); ++c) {
             EmBleCharacteristic* currentChr = currentSvc->getCharacteristic(c);
-            
-            // 1. FIX: Statically or dynamically instantiate a stable local variable for the UUID.
-            // This prevents the "taking address of rvalue" error entirely.
-            // 0x2901 is the standard 16-bit UUID for a Characteristic User Description (CUD)
-            ble_uuid16_t desc_uuid = {
-                .u = { .type = BLE_UUID_TYPE_16 },
-                .value = 0x2901
-            };
 
-            m_runtimeDescDefinitions[flatDescIdx] = {}; 
-            // Assign the address of our valid, locally created struct type
-            m_runtimeDescDefinitions[flatDescIdx].uuid = &desc_uuid.u;
+            // 1. The user description descriptor followed by its list terminator
+            m_runtimeDescDefinitions[flatDescIdx] = {};
+            m_runtimeDescDefinitions[flatDescIdx].uuid = &s_cudUuid.u;
             m_runtimeDescDefinitions[flatDescIdx].att_flags = BLE_ATT_F_READ;
             m_runtimeDescDefinitions[flatDescIdx].access_cb = EmBleServer::descriptorAccessCallback_;
             m_runtimeDescDefinitions[flatDescIdx].arg = currentChr;
+            m_runtimeDescDefinitions[flatDescIdx + 1] = {}; // Terminator
 
             // 2. Map out the characteristic definitions securely
             m_runtimeCharDefinitions[flatCharIdx] = {};
@@ -130,7 +152,7 @@ void EmBleServer::initGattServices_() {
             m_runtimeCharDefinitions[flatCharIdx].flags = static_cast<int>(currentChr->getProperties());
 
             flatCharIdx++;
-            flatDescIdx++;
+            flatDescIdx += 2;
         }
 
         // Clean layout boundary terminator mapping entry
@@ -149,6 +171,7 @@ void EmBleServer::initGattServices_() {
     // Register our newly constructed flat tables into the NimBLE core
     ESP_ERROR_CHECK(ble_gatts_count_cfg(m_runtimeGattTable));
     ESP_ERROR_CHECK(ble_gatts_add_svcs(m_runtimeGattTable));
+    return true;
 }
 
 int EmBleServer::characteristicAccessCallback_(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt* ctxt, void* arg) {
@@ -158,7 +181,8 @@ int EmBleServer::characteristicAccessCallback_(uint16_t conn, uint16_t attr, str
     switch (ctxt->op) {
         case BLE_GATT_ACCESS_OP_READ_CHR: {
             // Lets try to write to a stack buffer to avoid heap allocation for most of the requests
-            EmSboBuffer <uint8_t, 64> buf(targetChr->getDataLen());
+            // (unknown data length: read up to the stack buffer size)
+            EmSboBuffer <uint8_t, 64> buf(targetChr->getDataLen() > 0 ? targetChr->getDataLen() : 64);
             uint16_t actualDataLen = targetChr->executeRead_(buf.getBuffer(), buf.getMaxSize());
             
             if (actualDataLen > buf.getMaxSize()) {
@@ -168,13 +192,24 @@ int EmBleServer::characteristicAccessCallback_(uint16_t conn, uint16_t attr, str
             
             if (actualDataLen > 0) {
                 // Safely append the raw bytes from our stack buffer into NimBLE's network packet buffer (mbuf)
-                return os_mbuf_append(ctxt->om, buf.getBuffer(), actualDataLen);
+                int rc = os_mbuf_append(ctxt->om, buf.getBuffer(), actualDataLen);
+                return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
             }
-            return 0; // Read completed with empty payload            
+            return 0; // Read completed with empty payload
         }
-        case BLE_GATT_ACCESS_OP_WRITE_CHR:
-            targetChr->executeWrite_(ctxt->om->om_data, ctxt->om->om_len);
+        case BLE_GATT_ACCESS_OP_WRITE_CHR: {
+            // The written data might be split over a chain of mbufs: flatten it
+            uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
+            EmSboBuffer <uint8_t, 64> buf(len > 0 ? len : 1);
+            uint16_t copied = 0;
+            if (ble_hs_mbuf_to_flat(ctxt->om, buf.getBuffer(), len, &copied) != 0) {
+                return BLE_ATT_ERR_UNLIKELY;
+            }
+            if (!targetChr->executeWrite_(buf.getBuffer(), copied)) {
+                return BLE_ATT_ERR_UNLIKELY; // Rejected by the user callback
+            }
             return 0;
+        }
     }
     return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
 }
@@ -183,7 +218,11 @@ int EmBleServer::descriptorAccessCallback_(uint16_t conn, uint16_t attr, struct 
     EmBleCharacteristic* targetChr = static_cast<EmBleCharacteristic*>(arg);
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_DSC && targetChr) {
         const char* textLabel = targetChr->getDescription();
-        return os_mbuf_append(ctxt->om, textLabel, strlen(textLabel));
+        if (textLabel == nullptr) {
+            textLabel = "";
+        }
+        int rc = os_mbuf_append(ctxt->om, textLabel, strlen(textLabel));
+        return rc == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
     return BLE_ATT_ERR_REQ_NOT_SUPPORTED;
 }
@@ -207,12 +246,15 @@ bool EmBleServer::sendNotification(uint16_t valHandle, const uint8_t* data, uint
         return false;
     }
     struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
-    if (om) {
-        int rc = ble_gatts_notify_custom(m_connHandle, valHandle, om);
-        if (rc != 0) {
-            ESP_LOGE("EmBleServer", "Failed to stream notification packet: %d", rc);
-            return false;
-        }
+    if (om == nullptr) {
+        ESP_LOGE("EmBleServer", "No buffer for notification packet");
+        return false;
+    }
+    // NOTE: the mbuf is consumed (freed) by NimBLE, also on error
+    int rc = ble_gatts_notify_custom(m_connHandle, valHandle, om);
+    if (rc != 0) {
+        ESP_LOGE("EmBleServer", "Failed to stream notification packet: %d", rc);
+        return false;
     }
     return true;
 }
@@ -222,12 +264,15 @@ bool EmBleServer::sendIndication(uint16_t valHandle, const uint8_t* data, uint16
         return false;
     }
     struct os_mbuf *om = ble_hs_mbuf_from_flat(data, len);
-    if (om) {
-        int rc = ble_gatts_indicate_custom(m_connHandle, valHandle, om);
-        if (rc != 0) {
-            ESP_LOGE("EmBleServer", "Failed to stream indication packet: %d", rc);
-            return false;
-        }
+    if (om == nullptr) {
+        ESP_LOGE("EmBleServer", "No buffer for indication packet");
+        return false;
+    }
+    // NOTE: the mbuf is consumed (freed) by NimBLE, also on error
+    int rc = ble_gatts_indicate_custom(m_connHandle, valHandle, om);
+    if (rc != 0) {
+        ESP_LOGE("EmBleServer", "Failed to stream indication packet: %d", rc);
+        return false;
     }
     return true;
 }
@@ -267,28 +312,30 @@ void EmBleServer::onStackReset_(int reason) {
     ESP_LOGE(TAG, "Critical Stack Reset Incident! Reason: %d", reason);
 }
 
-void EmBleServer::updateWhitelist_() {
+bool EmBleServer::updateWhitelist_() {
     ble_addr_t peers[MYNEWT_VAL(BLE_STORE_MAX_BONDS)];
     int num_peers = 0;
     int rc = ble_store_util_bonded_peers(peers, &num_peers, MYNEWT_VAL(BLE_STORE_MAX_BONDS));
-    
-    if (rc == 0 && num_peers > 0) {
+
+    if (rc == 0 && num_peers > 0 && ble_gap_wl_set(peers, num_peers) == 0) {
         ESP_LOGI(TAG, "Hybrid Shield Activated. Loading %d Whitelist entries.", num_peers);
-        ble_gap_wl_set(peers, num_peers);
-    } else {
-        ESP_LOGI(TAG, "Whitelist trace clear. Open to general connections.");
-        ble_gap_wl_set(NULL, 0);
+        return true;
     }
+    ESP_LOGI(TAG, "Whitelist trace clear. Open to general connections.");
+    ble_gap_wl_set(NULL, 0);
+    return false;
 }
 
 void EmBleServer::startAdvertising_() {
-    updateWhitelist_();
+    const bool hasBondedPeers = updateWhitelist_();
 
     struct ble_gap_adv_params adv_params;
     memset(&adv_params, 0, sizeof(adv_params));
-    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND; 
-    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN; 
-    adv_params.filter_policy = BLE_HCI_ADV_FILT_CONN; // Hybrid Gate policy
+    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    // Only bonded peers can connect once any exists, otherwise an empty
+    // whitelist would refuse every connection (first pairing impossible)
+    adv_params.filter_policy = hasBondedPeers ? BLE_HCI_ADV_FILT_CONN : BLE_HCI_ADV_FILT_NONE;
 
     struct ble_hs_adv_fields fields;
     memset(&fields, 0, sizeof(fields));
@@ -312,8 +359,7 @@ int EmBleServer::gapEventHandler_(struct ble_gap_event* event, void* arg) {
         case BLE_GAP_EVENT_CONNECT:
             if (event->connect.status == 0) {
                 m_connHandle = event->connect.conn_handle;
-                ble_gap_conn_find(m_connHandle, &desc);
-                if (!desc.sec_state.bonded) {
+                if (ble_gap_conn_find(m_connHandle, &desc) != 0 || !desc.sec_state.bonded) {
                     ESP_LOGW(TAG, "Challenging untrusted client link connection request...");
                     ble_gap_security_initiate(m_connHandle);
                 }

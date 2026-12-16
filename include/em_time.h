@@ -6,6 +6,7 @@
 #ifdef EM_TIME
 
 #include <time.h>
+#include <sys/time.h>
 #include <esp_timer.h>
 #include <esp_sntp.h>
 
@@ -61,37 +62,51 @@ public:
     // Get the current utc time in milliseconds since epoch
     static bool nowUtcMs(EmEpochAsMillisec& currentTimeMs) {
         if (isInitialized()) {
-            currentTimeMs = EmEpochAsMillisec(time(nullptr) * 1000);
+            struct timeval tv;
+            gettimeofday(&tv, nullptr);
+            currentTimeMs = EmEpochAsMillisec(static_cast<int64_t>(tv.tv_sec) * 1000 + tv.tv_usec / 1000);
             return true;
         }
         return false;
     }
 
-    // Get the current local time in seconds since epoch
+    // Get the current local time in seconds since 1970-01-01 00:00 "local wall clock",
+    // i.e. UTC epoch + timezone offset (DST included).
+    // NOTE: this is NOT a UTC epoch: do not compare it with UTC epochs, like 'nowUtc'
+    //       or 'EmEpoch::fromTime' (mktime) values. Use 'gmtime_r' (not 'localtime_r')
+    //       to split it into date/time fields.
     template<typename T>
     static bool nowLocal(EmEpochBase<T>& currentTime) {
         if (isInitialized()) {
-            time_t now;
-            struct tm tm;
-            time(&now);
-            localtime_r(&now, &tm);
-            currentTime.value = static_cast<T>(mktime(&tm));
+            time_t now = time(nullptr);
+            currentTime.value = static_cast<T>(now + utcOffsetSec(now));
             return true;
         }
         return false;
     }
 
-    // Get the current local time in milliseconds since epoch
+    // Get the current local time in milliseconds since 1970-01-01 00:00 "local wall clock"
+    // (see 'nowLocal')
     static bool nowLocalMs(EmEpochAsMillisec& currentTimeMs) {
         if (isInitialized()) {
-            time_t now;
-            struct tm tm;
-            time(&now);
-            localtime_r(&now, &tm);
-            currentTimeMs = EmEpochAsMillisec(mktime(&tm) * 1000);
+            struct timeval tv;
+            gettimeofday(&tv, nullptr);
+            const int64_t localSec = static_cast<int64_t>(tv.tv_sec) + utcOffsetSec(tv.tv_sec);
+            currentTimeMs = EmEpochAsMillisec(localSec * 1000 + tv.tv_usec / 1000);
             return true;
         }
         return false;
+    }
+
+    // Returns the offset in seconds of the local time (set timezone, DST included)
+    // from UTC at the given UTC epoch (e.g. +3600 for CET, +7200 for CEST)
+    static int32_t utcOffsetSec(time_t utcTime) {
+        struct tm local;
+        if (localtime_r(&utcTime, &local) == nullptr) {
+            return 0;
+        }
+        // Local date/time fields read as if they were UTC, minus the real UTC epoch
+        return static_cast<int32_t>(fieldsAsUtcEpoch_(local) - static_cast<int64_t>(utcTime));
     }
     
     // Get the current local time as a struct tm based on set timezone (if any)
@@ -121,6 +136,21 @@ public:
     }    
 
 private:
+    // Seconds since 1970-01-01 00:00 of the given date/time fields, read as UTC
+    // (portable 'timegm': not available on all toolchains)
+    static int64_t fieldsAsUtcEpoch_(const struct tm& t) {
+        // Days from civil date (proleptic Gregorian calendar, H. Hinnant's algorithm)
+        int64_t y = static_cast<int64_t>(t.tm_year) + 1900;
+        const int64_t m = t.tm_mon + 1; // 1..12
+        y -= (m <= 2) ? 1 : 0;
+        const int64_t era = (y >= 0 ? y : y - 399) / 400;
+        const int64_t yoe = y - era * 400;                                  // [0, 399]
+        const int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + t.tm_mday - 1; // [0, 365]
+        const int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;          // [0, 146096]
+        const int64_t days = era * 146097 + doe - 719468;
+        return days * 86400 + t.tm_hour * 3600 + t.tm_min * 60 + t.tm_sec;
+    }
+
     static bool setup_(const char* tz = nullptr,
                        const char* ntpServer1 = "pool.ntp.org",
                        const char* ntpServer2 = "time.nist.gov",

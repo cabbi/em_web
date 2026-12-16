@@ -101,39 +101,40 @@ public:
         return m_clientHandle != nullptr;
     }
 
-    EmHttpsRequestResult postJson(const char* endpoint, 
+    EmHttpsRequestResult postJson(const char* endpoint,
                                   const char* cmd,
                                   const char* params) {
-        EmStringXL request;
-        EmJsonWriter reqWriter(request);
-        reqWriter.beginObject();
-        reqWriter.addString("cmd", cmd);
-        reqWriter.addObject("params", params);
-		reqWriter.finalize();
         bool gotAllResponse = false;
-        return postJson(endpoint, request.c_str(), nullptr, 0, gotAllResponse);
+        return postJson(endpoint, cmd, params, nullptr, 0, gotAllResponse);
     }
 
-    EmHttpsRequestResult postJson(const char* endpoint, 
+    EmHttpsRequestResult postJson(const char* endpoint,
                                   const char* cmd,
-                                  const char* params, 
-                                  EmStringBase& response, 
+                                  const char* params,
+                                  EmStringBase& response,
                                   bool& gotAllResponse) {
-        return postJson(endpoint, cmd, params, response.buffer(), response.capacity(), gotAllResponse);
+        // NOTE: the response buffer size includes the null termination
+        return postJson(endpoint, cmd, params, response.buffer(), response.capacity()+1, gotAllResponse);
     }
 
-    EmHttpsRequestResult postJson(const char* endpoint, 
+    EmHttpsRequestResult postJson(const char* endpoint,
                                   const char* cmd,
-                                  const char* params, 
-                                  char* response, 
-                                  size_t responseSize, 
+                                  const char* params,
+                                  char* response,
+                                  size_t responseSize,
                                   bool& gotAllResponse) {
+        gotAllResponse = false;
         EmStringXL request;
         EmJsonWriter reqWriter(request);
         reqWriter.beginObject();
         reqWriter.addString("cmd", cmd);
         reqWriter.addObject("params", params);
 		reqWriter.finalize();
+        if (reqWriter.hasError()) {
+            // Do not send a truncated (i.e. invalid) json request
+            logError<80>("EmHttpsClient", "Request too long for '%s' command", cmd != nullptr ? cmd : "");
+            return EmHttpsRequestResult::failed;
+        }
         return postJson(endpoint, request.c_str(), response, responseSize, gotAllResponse);
     }
 
@@ -193,7 +194,8 @@ protected:
                                        const char* payload, 
                                        EmHttpsRequestStream& resStream);
 
-    void endRequest_();
+    // Ends the request opened by 'resStream' (nothing done if the stream does not own an open request)
+    void endRequest_(EmHttpsRequestStream& resStream);
 
 private:
     esp_http_client_handle_t m_clientHandle;
@@ -227,16 +229,21 @@ public:
         
     ~EmHttpsRequestStream() {
         end();
-    }   
+    }
+
+    // A copy would end the same request twice
+    EmHttpsRequestStream(const EmHttpsRequestStream&) = delete;
+    EmHttpsRequestStream& operator=(const EmHttpsRequestStream&) = delete;
 
     void end() {
-        m_httpsClient.endRequest_();
+        m_httpsClient.endRequest_(*this);
     }
 
     // Checks if the request was successfully initiated and the stream is valid for reading.
     bool isValid() const { return m_isValid; }
 
     int getStatusCode() const { return m_statusCode; }
+    // The (decoded) content length or -1 if unknown (e.g. chunked or Base64 encoded response)
     int getContentLength() const { return m_contentLength; }
 
     // Stream reading methods implementation 
@@ -254,14 +261,15 @@ private:
         m_peekedByte = -1;
         m_b64CacheLen = 0;
         m_b64CachePos = 0;
-        // Handle length adjustments for Base64 streams
-        if (isBase64 && contentLength > 0) {
-            m_contentLength = (contentLength / 4) * 3; 
+        if (isBase64) {
+            // The exact decoded length is unknown (padding, line breaks): report it as unknown
+            // and use the (upper bound) estimate only for 'available'.
+            m_contentLength = -1;
+            m_availableBytes = (contentLength > 0) ? (contentLength / 4) * 3 : -1;
         } else {
-            m_contentLength = contentLength;
+            m_contentLength = (contentLength >= 0) ? contentLength : -1;
+            m_availableBytes = m_contentLength;
         }
-        
-        m_availableBytes = m_contentLength; 
     }
 
     // Member vars
@@ -274,6 +282,7 @@ private:
     int m_availableBytes = 0; 
     bool m_isBase64 = false;
     bool m_isValid = false;
+    bool m_ownsRequest = false;   // The client request (and its lock) is owned by this stream
     uint8_t m_b64Cache[4];         // Stores leftover decoded binary bytes
     size_t m_b64CacheLen = 0;      // How many bytes are currently in the cache
     size_t m_b64CachePos = 0;      // Current read position in the cache

@@ -31,13 +31,13 @@ class EmNet {
 public:
     // Initialize the Idf underlying TCP/IP stack
     static bool init() {
-        if (m_initialized) {
+        // Thread safe "call once": concurrent callers wait until 'esp_netif_init' is done
+        static const bool initialized = []() {
+            ESP_ERROR_CHECK(esp_netif_init()); // Pass or abort!
             return true;
-        }
-        // We set initialize as soon as possible to avoid someone else colling this!
-        m_initialized = true; 
-        ESP_ERROR_CHECK(esp_netif_init()); // Pass or abort!
-        return m_initialized;
+        }();
+        m_initialized = initialized;
+        return initialized;
     }
 
     // Checks the internet connection with the given method.

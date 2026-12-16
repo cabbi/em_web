@@ -62,7 +62,12 @@ size_t EmFirmwareUpdate::writeStream(EmStreamRx& stream) {
 
     // Keep pulling bytes from the stream while data is available
     EmTimeout dataTimeout(3000);
-    while (dataTimeout.isNotExpired()) {
+    while (m_isRunning && dataTimeout.isNotExpired()) {
+        // Declared size fully received: no need to wait for more data
+        if (m_size != OTA_SIZE_UNKNOWN && m_bytesWritten >= m_size) {
+            break;
+        }
+
         // Any data available
         if (stream.available() <= 0) {
             tDelay(100, true);

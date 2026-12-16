@@ -3,6 +3,8 @@
 
 #include <mqtt_client.h>
 #include <vector>
+#include <memory>
+#include <atomic>
 
 // FreeRTOS includes for Mutex handling
 #include "freertos/FreeRTOS.h"
@@ -65,7 +67,7 @@ public:
                  size_t payloadBufferSize, 
                  EmFloodGuard& endpointTimeout = noFloodGuard)
      : m_payloadBuffer(payloadBuffer), 
-       m_payloadBufferCapacity(payloadBufferSize-1),
+       m_payloadBufferCapacity(payloadBufferSize > 0 ? payloadBufferSize-1 : 0),
        m_endpointTimeout(endpointTimeout) {}
 
     ~EmMqttClient() {
@@ -93,6 +95,8 @@ public:
 
     // Close the MQTT broker connection handler and optionally remove all subscriptions.
     // The client will automatically disconnect from the broker and free all resources.
+    // NOTE: do not call it from a client callback (i.e. the MQTT task) and not concurrently
+    //       with 'publish', 'subscribe' or 'unsubscribe' calls of other tasks.
     bool close(bool removeAllSubscriptions);
 
     // Publishes a message to the specified topic with the given payload and QoS level.    
@@ -151,7 +155,9 @@ private:
     std::atomic<esp_mqtt_client_handle_t> m_client = nullptr;    
     EmMqttOnStatusChangedCallback m_statusChangedCallback = nullptr;
     
-    std::vector<Subscription_*> m_subscriptions;
+    // NOTE: shared pointers so a message being dispatched (MQTT task) keeps its subscriptions
+    //       alive even if another task unsubscribes them meanwhile
+    std::vector<std::shared_ptr<Subscription_>> m_subscriptions;
     ts_bool m_connected = false;
 
     EmMqttStringTopic m_currentTopic;

@@ -41,6 +41,11 @@ private:
 class Esp32OtaUpdater: public EmOtaUpdater {
 public:
     virtual bool update(EmStreamRx& client, size_t contentLength) override {
+        // 0 or a negative length converted to size_t (e.g. -1 = chunked)
+        // means the size is unknown
+        if (contentLength == 0 || contentLength > static_cast<size_t>(INT32_MAX)) {
+            contentLength = OTA_SIZE_UNKNOWN;
+        }
         EmFirmwareUpdate update;
         if (!update.begin(contentLength)) {
             logError("Esp32OtaUpdater", "Not enough space to begin OTA");
@@ -50,9 +55,12 @@ public:
         if (written == 0) {
             logError("Esp32OtaUpdater", "Update failed");
             return false;
-        } 
+        }
+        if (!update.end()) {
+            logError("Esp32OtaUpdater", "Update failed (image not finalized)");
+            return false;
+        }
         logInfo("Esp32OtaUpdater", "Update successful!");
-        update.end();
         return true;
     }
 

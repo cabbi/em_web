@@ -53,8 +53,11 @@ bool EmTime::setup_(const char* tz,
         logWarning("EmTime", "EmTime already started!");
         return false;
     }
-    // Setup timezone
-    setTimeZone(tz);
+    // Setup timezone (only if provided: never reset to UTC a timezone already set, e.g.
+    // by the application while this runs in another task)
+    if (tz != nullptr) {
+        setTimeZone(tz);
+    }
     // Initialize time handling
     esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
     if (ntpServer1 != nullptr) {

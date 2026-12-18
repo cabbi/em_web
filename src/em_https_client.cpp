@@ -93,6 +93,7 @@ EmHttpsRequestResult EmHttpsClient::beginRequest_(const char* endpoint,
                                                   const char* payload, 
                                                   EmHttpsRequestStream& resStream) {
     resStream.m_ownsRequest = false;
+    m_lastStatusCode = 0;
     if (!isInitialized() && !init()) {
         return EmHttpsRequestResult::notInitialized;
     }
@@ -161,6 +162,7 @@ EmHttpsRequestResult EmHttpsClient::beginRequest_(const char* endpoint,
     }
     
     int status_code = esp_http_client_get_status_code(m_clientHandle);
+    m_lastStatusCode = status_code;
     int64_t response_size = esp_http_client_get_content_length(m_clientHandle);
     if (esp_http_client_is_chunked_response(m_clientHandle) || response_size > INT32_MAX) {
         response_size = -1; // Unknown length
@@ -198,6 +200,7 @@ EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint,
                                     bool isJsonRequest,
                                     bool& gotAllResponse) {
     gotAllResponse = false;
+    m_lastStatusCode = 0;
     if (response != nullptr && responseSize > 0) {
         response[0] = 0; // No (old) content if the response has no body
     }
@@ -268,6 +271,7 @@ EmHttpsRequestResult EmHttpsClient::executeRequest_(const char* endpoint,
     bool success = false;
     if (err == ESP_OK) {
         int status_code = esp_http_client_get_status_code(m_clientHandle);
+        m_lastStatusCode = status_code;
         if (status_code >= 200 && status_code < 300) {
             success = true;
             logDebug("EmHttpsClient", "HTTP request SUCCEED!");

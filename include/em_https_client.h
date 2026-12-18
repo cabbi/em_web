@@ -152,6 +152,13 @@ public:
         return executeRequest_(endpoint, HTTP_METHOD_GET, nullptr, response, responseSize, false, gotAllResponse);
     }
 
+    // HTTP status code of the last request (e.g. 200, 404, 503), 0 if no HTTP response was
+    // received (not connected, flood guard block, connection/transport failure...).
+    // Useful to tell permanent failures (4xx: resending the same request is useless) from
+    // transient ones (no response, 5xx).
+    // NOTE: with a client shared between tasks, read it under the same lock used to send.
+    int getLastStatusCode() const { return m_lastStatusCode; }
+
 protected:
     static esp_err_t http_event_handler_(esp_http_client_event_t *evt);
     void cleanup_();
@@ -210,6 +217,7 @@ private:
     ts_bool m_isConnected; // A connection is open (tracked via HTTP_EVENT_ON_CONNECTED/DISCONNECTED)
     EmFloodGuard& m_endpointTimeout;
     const EmHttpsConnectionOptions m_options;
+    ts_int32 m_lastStatusCode = 0; // HTTP status of the last request (0: no HTTP response)
 };
 
 // A helper class to manage the lifecycle of a streamed request.

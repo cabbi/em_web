@@ -44,6 +44,27 @@ public:
         return s_isInitialized.load();
     }
 
+    // Takes the system clock as valid without waiting for the NTP sync, if it holds a
+    // plausible date. The RTC keeps the time across software, watchdog and panic restarts
+    // (NOT across power cycles), so a restart while offline does not lose the time.
+    // NOTE: it can be called before 'begin'. Returns true if the time is (now) initialized.
+    static bool adoptSystemTime() {
+        if (isInitialized()) {
+            return true;
+        }
+        time_t now = time(nullptr);
+        struct tm t;
+        gmtime_r(&now, &t);
+        if (t.tm_year <= 120) { // Same valid year check as the NTP sync callback
+            return false;
+        }
+        logInfo<100>("EmTime", "Time kept from before the restart: %d-%02d-%02d %02d:%02d:%02d (UTC)",
+                      t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                      t.tm_hour, t.tm_min, t.tm_sec);
+        s_isInitialized.store(true);
+        return true;
+    }
+
     static void setTimeZone(const char* tz) {
         setenv("TZ", tz == nullptr ? "" : tz , 1);
         tzset();
